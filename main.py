@@ -2,6 +2,7 @@ import cv2
 import mediapipe as mp
 import numpy as np
 import time
+from collections import deque
 
 # ==========================================================
 # EYE CONTROLLED COMMUNICATION
@@ -21,26 +22,52 @@ EAR_MIN_THRESHOLD = 0.09
 EAR_MAX_THRESHOLD = 0.19
 EAR_BASELINE_START = 0.30
 
+# Looking DOWN lowers the eyelids, which looks like a half-closed eye. While
+# the gaze is down, "closed" needs a much lower EAR (a real blink goes far
+# below it), and a closure during a downward look never counts as a blink.
+EAR_CLOSE_RATIO_DOWN = 0.40
+DOWN_EYELID_SY = 0.8        # vertical gaze value (1.0 = trigger) that counts as "clearly down"
+
+# The "open eye" EAR is learned from the last few seconds: a high percentile
+# ignores blinks (low values) and short wide-eye moments (rare high values).
+EAR_HISTORY = 150           # samples (about 5 seconds)
+EAR_OPEN_PERCENTILE = 75
+
 WINK_MIN_TIME = 0.15        # shortest closure counted as a wink
 WINK_MAX_TIME = 1.5         # longest closure counted as a wink
 WINK_OPEN_MARGIN = 0.03     # the other eye must be clearly open
 BLINK_MAX_TIME = 0.7        # longer closures are "resting", not a blink
 DOUBLE_BLINK_GAP = 0.9      # max time between the two blinks
 BLINK_SETTLE = 0.35         # gaze is ignored this long after eyes reopen
+BLINK_SEQUENCE_GAP = 2.0    # a pause this long starts a new timeline (1, 2, ...)
+TIMELINE_CLEAR = 6.0        # timeline empties after this long without blinks
 
 # ---------- Gaze settings ----------
-GAZE_DWELL = 0.30           # look this long to make the first move
-GAZE_REPEAT = 0.65          # keep looking: move again every X seconds
-GAZE_ZONE_X = 0.35          # share of calibrated range = a sideways "look"
-GAZE_ZONE_Y = 0.30          # share of calibrated range = an up/down "look"
-GAZE_SMOOTHING = 0.4        # 0..1, higher = faster but noisier
-VERT_LID_WEIGHT = 0.15      # extra weight for iris position between eyelids
+# All gaze values are "iris shift in eye widths" measured from the centre
+# you calibrate. A direction triggers when the shift passes its TRIGGER
+# distance, which is the LARGEST of:
+#   - a share of the range you reached while calibrating (ZONE),
+#   - NOISE_MULT x the jitter measured while you looked at the centre,
+#   - MIN_TRIGGER (natural micro-movements of the eye).
+GAZE_DWELL = 0.50           # look this long to make the first move
+GAZE_REPEAT = 1.20          # keep looking: move again every X seconds
+GAZE_REARM = 0.25           # centre must be steady this long before a new look counts
+SELECT_AFTER_MOVE = 0.60    # a double blink right after a move is ignored
+GAZE_ZONE_X = 0.40          # share of calibrated range = a sideways "look"
+GAZE_ZONE_Y = 0.50          # share of calibrated range = an up/down "look"
+GAZE_EXIT = 0.60            # once a direction is active, hold it until below this
+GAZE_DOMINANCE = 1.4        # the main direction must beat the other axis by this much
+GAZE_SMOOTHING = 0.3        # 0..1, higher = faster but noisier
+NOISE_MULT = 4.0
+MIN_TRIGGER = 0.015
+RECENTER_TAU = 12.0         # seconds: the centre slowly follows small drift
+RECENTER_LIMIT = 0.5        # ...but only while clearly inside the centre zone
 
 # ---------- Calibration settings ----------
 CALIB_SETTLE = 1.6          # seconds to move your eyes to the dot
 CALIB_COLLECT = 1.2         # seconds recorded per step
-CALIB_MIN_SAMPLES = 6
-CALIB_MIN_RANGE = 0.008     # smallest accepted eye movement
+CALIB_MIN_SAMPLES = 10      # valid (eyes open, face found) samples needed
+CALIB_MAX_SPREAD = 0.02     # eyes must be still on the dot (std of samples)
 
 NOTICE_TIME = 1.5
 OVERLAY_SMOOTHING = 0.5     # eye outline smoothing (less jitter)
@@ -63,11 +90,12 @@ CALIB_STEPS = [
     ("DOWN", "Look DOWN at the bottom dot - eyes open, head still"),
 ]
 
-# Used until you press K and calibrate
+# Only used for the debug display until you press K and calibrate.
+# Gaze control is OFF until a calibration exists.
 DEFAULT_CALIBRATION = {
     "cx": 0.0, "cy": 0.0,
-    "left": 0.10, "right": 0.10,
-    "up": 0.05, "down": 0.05
+    "trig_left": 0.05, "trig_right": 0.05,
+    "trig_up": 0.03, "trig_down": 0.03
 }
 
 # ---------- Window layout (all pixel values) ----------
@@ -86,6 +114,8 @@ RIGHT_X2 = 1270
 CELL_W = 102
 CELL_H = 48
 CELL_GAP = 8
+
+WINDOW_NAME = "Eye Controlled Communication"
 
 FONT = cv2.FONT_HERSHEY_SIMPLEX
 
@@ -129,11 +159,30 @@ USER_RIGHT_CONTOUR = [
     263, 249, 390, 373, 374, 380, 381, 382
 ]
 
-# (iris landmarks, corner image-left, corner image-right, upper lid, lower lid)
+# (iris landmarks, corner on image-left, corner on image-right)
 EYE_GAZE_SETS = [
-    ([468, 469, 470, 471, 472], 33, 133, 159, 145),
-    ([473, 474, 475, 476, 477], 362, 263, 386, 374),
+    ([468, 469, 470, 471, 472], 33, 133),
+    ([473, 474, 475, 476, 477], 362, 263),
 ]
+
+
+# -------------------- WINDOW --------------------
+
+def fit_window():
+    """Shrink the window to the screen so the bottom panels are not hidden by the taskbar."""
+    scale = 1.0
+
+    try:
+        import ctypes
+        screen_w = ctypes.windll.user32.GetSystemMetrics(0)
+        screen_h = ctypes.windll.user32.GetSystemMetrics(1)
+        scale = min(1.0, (screen_w - 20) / CANVAS_W, (screen_h - 140) / CANVAS_H)
+    except Exception:
+        pass                    # not Windows: keep full size
+
+    cv2.namedWindow(WINDOW_NAME, cv2.WINDOW_NORMAL)
+    cv2.resizeWindow(WINDOW_NAME, int(CANVAS_W * scale), int(CANVAS_H * scale))
+    cv2.moveWindow(WINDOW_NAME, 0, 0)
 
 
 # -------------------- DRAWING HELPERS --------------------
@@ -438,6 +487,10 @@ def create_person(person_id, center):
         "left_ear": 0.3,
         "right_ear": 0.3,
         "ear_open": {"left": EAR_BASELINE_START, "right": EAR_BASELINE_START},
+        "ear_history": {
+            "left": deque(maxlen=EAR_HISTORY),
+            "right": deque(maxlen=EAR_HISTORY)
+        },
         "left_thr": EAR_BASELINE_START * EAR_CLOSE_RATIO,
         "right_thr": EAR_BASELINE_START * EAR_CLOSE_RATIO,
         "left_closed": False,
@@ -455,8 +508,10 @@ def create_person(person_id, center):
         "last_blink": 0,
         "double_blink": False,
         "last_closed": 0,
+        "looking_down": False,
         "timeline": [],          # list of (blink number, time)
         "offset": None,          # smoothed iris offset (horizontal, vertical)
+        "fresh": False,          # True only if offset was updated THIS frame
         "gaze": "CENTER",
         "overlay_cache": {}      # smoothed eye outlines for drawing
     }
@@ -471,27 +526,40 @@ def update_thresholds(person, left_ear, right_ear):
     little but stays far above a real blink, so it is no longer ignored.
     """
     ears = {"left": left_ear, "right": right_ear}
+    down = person["looking_down"]
+    ratio = EAR_CLOSE_RATIO_DOWN if down else EAR_CLOSE_RATIO
 
     for side in ("left", "right"):
-        ear = min(ears[side], 0.42)
-        base = person["ear_open"][side]
+        history = person["ear_history"][side]
 
-        if ear >= base:
-            base = 0.7 * base + 0.3 * ear           # open wider: adapt fast
-        elif ear > base * 0.75:
-            base = 0.995 * base + 0.005 * ear       # drift slowly
+        # Learn only from "eyes at rest" frames, not from a downward look
+        if not down or not history:
+            history.append(min(ears[side], 0.42))
+
+        if len(history) < 10:
+            base = float(np.median(history))
+        else:
+            base = float(np.percentile(history, EAR_OPEN_PERCENTILE))
 
         person["ear_open"][side] = base
 
         person[side + "_thr"] = float(np.clip(
-            base * EAR_CLOSE_RATIO, EAR_MIN_THRESHOLD, EAR_MAX_THRESHOLD
+            base * ratio, EAR_MIN_THRESHOLD, EAR_MAX_THRESHOLD
         ))
 
 
 def register_blink(person, now):
     person["blinks"] += 1
-    person["timeline"].append((person["blinks"], now))
-    person["timeline"] = person["timeline"][-30:]
+
+    # The timeline numbers blinks inside one sequence: a pause starts over at 1
+    timeline = person["timeline"]
+
+    if timeline and now - timeline[-1][1] > BLINK_SEQUENCE_GAP:
+        timeline = []
+
+    number = timeline[-1][0] + 1 if timeline else 1
+    timeline.append((number, now))
+    person["timeline"] = timeline[-6:]
 
     if person["last_blink"] and now - person["last_blink"] <= DOUBLE_BLINK_GAP:
         person["double_blink"] = True
@@ -566,20 +634,20 @@ def get_eye_offset(landmarks):
     """
     Where is the iris inside the eye, measured along the eye's own axis
     (so head tilt does not matter) and in units of eye width?
-    Returns (horizontal, vertical). Horizontal: negative = looking toward
-    the left of the screen. Vertical: negative = looking up.
+    Returns (horizontal, vertical), averaged over both eyes.
+    Horizontal: negative = looking toward the left of the screen.
+    Vertical: negative = looking up.
 
-    The vertical value also uses where the iris sits BETWEEN the eyelids,
-    which reacts better to looking down than the eye corners alone.
+    Both values are measured against the eye CORNERS only. Corners do not
+    move when the eyelids do, so blinking, squinting or a lowered lid
+    cannot fake a vertical movement.
     """
     offsets = []
 
-    for iris_ids, corner_a, corner_b, upper_id, lower_id in EYE_GAZE_SETS:
+    for iris_ids, corner_a, corner_b in EYE_GAZE_SETS:
         iris = get_points(landmarks, iris_ids, CAM_W, CAM_H).mean(axis=0)
         start = get_points(landmarks, [corner_a], CAM_W, CAM_H)[0]
         end = get_points(landmarks, [corner_b], CAM_W, CAM_H)[0]
-        upper = get_points(landmarks, [upper_id], CAM_W, CAM_H)[0]
-        lower = get_points(landmarks, [lower_id], CAM_W, CAM_H)[0]
 
         axis = end - start
         eye_width = float(np.linalg.norm(axis))
@@ -589,23 +657,11 @@ def get_eye_offset(landmarks):
 
         along = axis / eye_width
         across = np.array([-along[1], along[0]])     # points downward
-        middle = (start + end) / 2.0
-
-        shift_along = float(np.dot(iris - middle, along))
-        shift_across = float(np.dot(iris - middle, across))
-
-        upper_across = float(np.dot(upper - middle, across))
-        lower_across = float(np.dot(lower - middle, across))
-        opening = lower_across - upper_across
-
-        if opening > 2.0:
-            lid_ratio = (shift_across - upper_across) / opening - 0.5
-        else:
-            lid_ratio = 0.0
+        shift = iris - (start + end) / 2.0
 
         offsets.append((
-            shift_along / eye_width,
-            shift_across / eye_width + VERT_LID_WEIGHT * lid_ratio
+            float(np.dot(shift, along)) / eye_width,
+            float(np.dot(shift, across)) / eye_width
         ))
 
     return np.mean(offsets, axis=0)
@@ -616,6 +672,7 @@ def gaze_vector(offset, calib):
     How far you are looking, as a multiple of the trigger distance.
     sx: -1 = enough to trigger LEFT, +1 = RIGHT
     sy: -1 = enough to trigger UP,   +1 = DOWN
+    Both axes use the same unit, so they can be compared fairly.
     """
     if offset is None:
         return 0.0, 0.0
@@ -623,26 +680,45 @@ def gaze_vector(offset, calib):
     dx = offset[0] - calib["cx"]
     dy = offset[1] - calib["cy"]
 
-    nx = dx / (calib["right"] if dx > 0 else calib["left"])
-    ny = dy / (calib["down"] if dy > 0 else calib["up"])
+    sx = dx / calib["trig_right" if dx > 0 else "trig_left"]
+    sy = dy / calib["trig_down" if dy > 0 else "trig_up"]
 
-    return nx / GAZE_ZONE_X, ny / GAZE_ZONE_Y
+    return sx, sy
 
 
-def classify_gaze(offset, calib):
+def classify_gaze(offset, calib, previous="CENTER"):
     sx, sy = gaze_vector(offset, calib)
+    ax, ay = abs(sx), abs(sy)
 
-    if max(abs(sx), abs(sy)) < 1.0:
+    # Already looking somewhere: keep that direction until clearly back
+    # near the centre (stops flickering between CENTER and a direction)
+    if previous in ("LEFT", "RIGHT"):
+        if ax >= GAZE_EXIT and ax >= ay and (sx > 0) == (previous == "RIGHT"):
+            return previous
+
+    elif previous in ("UP", "DOWN"):
+        if ay >= GAZE_EXIT and ay >= ax and (sy > 0) == (previous == "DOWN"):
+            return previous
+
+    # Both axes inside their trigger distance = centre
+    if max(ax, ay) < 1.0:
         return "CENTER"
 
-    if abs(sx) >= abs(sy):
+    # A direction only counts when it clearly beats the other axis
+    if ax >= ay * GAZE_DOMINANCE:
         return "RIGHT" if sx > 0 else "LEFT"
 
-    return "DOWN" if sy > 0 else "UP"
+    if ay >= ax * GAZE_DOMINANCE:
+        return "DOWN" if sy > 0 else "UP"
+
+    return "CENTER"
 
 
-def build_calibration(data):
-    """Returns (calibration, list of directions with too little movement)."""
+def build_calibration(data, noise):
+    """
+    Returns (calibration, list of directions that are unreliable).
+    noise = (horizontal, vertical) jitter measured while looking at the centre.
+    """
     cx, cy = float(data["CENTER"][0]), float(data["CENTER"][1])
 
     ranges = {
@@ -652,12 +728,21 @@ def build_calibration(data):
         "down": float(data["DOWN"][1]) - cy,
     }
 
-    weak = [name for name, value in ranges.items() if value < CALIB_MIN_RANGE]
-
     calib = {"cx": cx, "cy": cy}
+    weak = []
 
-    for name, value in ranges.items():
-        calib[name] = max(value, CALIB_MIN_RANGE)
+    for name, reach in ranges.items():
+        horizontal = name in ("left", "right")
+        zone = GAZE_ZONE_X if horizontal else GAZE_ZONE_Y
+        jitter = float(noise[0] if horizontal else noise[1])
+
+        trigger = max(zone * reach, NOISE_MULT * jitter, MIN_TRIGGER)
+        calib["trig_" + name] = trigger
+
+        # Unreliable: the eyes barely moved (or moved the wrong way), or
+        # the trigger distance is almost as far as the eyes ever went.
+        if trigger > 0.85 * reach:
+            weak.append(name)
 
     return calib, weak
 
@@ -699,6 +784,7 @@ selected_person_id = None
 last_controller_id = None
 
 word_index = 0
+last_move_at = 0.0
 message_words = []
 running = True
 debug_mode = False
@@ -716,8 +802,12 @@ calib_step = 0
 calib_step_start = 0.0
 calib_samples = []
 calib_data = {}
+calib_noise = np.zeros(2)
 
 prev_now = time.time()
+
+set_notice("Gaze control starts after calibration", AMBER, 8.0)
+fit_window()
 
 
 # -------------------- MAIN LOOP --------------------
@@ -744,6 +834,7 @@ while True:
 
         for person in people.values():
             person["matched"] = False
+            person["fresh"] = False
 
         if results.multi_face_landmarks:
             for face in results.multi_face_landmarks:
@@ -798,6 +889,13 @@ while True:
                 person["left_ear"] = left_ear
                 person["right_ear"] = right_ear
 
+                # Use the previous frame's smoothed gaze to know if the eyes are down
+                person["looking_down"] = bool(
+                    calibrated
+                    and person["offset"] is not None
+                    and gaze_vector(person["offset"], calibration)[1] > DOWN_EYELID_SY
+                )
+
                 update_thresholds(person, left_ear, right_ear)
                 update_eye_states(person, left_ear, right_ear, now)
 
@@ -818,7 +916,16 @@ while True:
                             + GAZE_SMOOTHING * new_offset
                         )
 
-                person["gaze"] = classify_gaze(person["offset"], calibration)
+                    person["fresh"] = True
+
+                # Without a calibration there is no real centre, so the
+                # gaze stays CENTER instead of guessing.
+                if calibrated:
+                    person["gaze"] = classify_gaze(
+                        person["offset"], calibration, person["gaze"]
+                    )
+                else:
+                    person["gaze"] = "CENTER"
 
                 # ----- Drawing on the camera image -----
                 draw_eye_overlay(
@@ -851,14 +958,6 @@ while True:
                         (max(5, min(face_x)), base_y), AMBER, 0.42
                     )
 
-                    if person["offset"] is not None:
-                        draw_text(
-                            display,
-                            f"IRIS  H {person['offset'][0]:+.3f}  V {person['offset'][1]:+.3f}",
-                            (max(5, min(face_x)), min(CAM_H - 8, base_y + 18)),
-                            AMBER, 0.42
-                        )
-
         for person_id in list(people):
             if now - people[person_id]["last_seen"] > TRACK_TIMEOUT:
                 del people[person_id]
@@ -872,6 +971,11 @@ while True:
         controller is not None
         and now - controller["last_closed"] < BLINK_SETTLE
     )
+
+    # Old blinks fade out of the timeline
+    for person in people.values():
+        if person["timeline"] and now - person["timeline"][-1][1] > TIMELINE_CLEAR:
+            person["timeline"] = []
 
     controller_closed = (
         controller is not None
@@ -895,22 +999,32 @@ while True:
         else:
             elapsed = now - calib_step_start
 
-            # Record while the eyes are open (a lowered gaze is fine)
-            if (
-                elapsed >= CALIB_SETTLE
-                and controller["offset"] is not None
-                and not controller_closed
-            ):
+            # Record only FRESH values (face found, eyes open, offset updated
+            # this frame) - never a frozen value from an earlier frame.
+            if elapsed >= CALIB_SETTLE and controller["fresh"]:
                 calib_samples.append(np.array(controller["offset"]))
 
             if elapsed >= CALIB_SETTLE + CALIB_COLLECT:
-                if len(calib_samples) >= CALIB_MIN_SAMPLES:
-                    step_name = CALIB_STEPS[calib_step][0]
-                    calib_data[step_name] = np.median(calib_samples, axis=0)
+                samples = np.array(calib_samples)
+                step_name = CALIB_STEPS[calib_step][0]
+
+                if len(samples) < CALIB_MIN_SAMPLES:
+                    set_notice("Keep your eyes open and look at the dot", AMBER, 2.0)
+
+                elif samples.std(axis=0).max() > CALIB_MAX_SPREAD:
+                    set_notice("Eyes were moving - hold still on the dot", AMBER, 2.0)
+
+                else:
+                    calib_data[step_name] = np.median(samples, axis=0)
+
+                    if step_name == "CENTER":
+                        # How much the iris jitters at rest: sets the dead zone
+                        calib_noise = samples.std(axis=0)
+
                     calib_step += 1
 
                     if calib_step >= len(CALIB_STEPS):
-                        calibration, weak = build_calibration(calib_data)
+                        calibration, weak = build_calibration(calib_data, calib_noise)
                         calibrated = True
                         calib_active = False
 
@@ -926,10 +1040,8 @@ while True:
                         gaze_candidate = "CENTER"
                         gaze_started = now
                         gaze_last_move = 0.0
-                else:
-                    set_notice("Keep your eyes open and look at the dot", AMBER, 2.0)
 
-                # Next step (or retry this one if too few samples)
+                # Next step (or retry this one)
                 calib_samples = []
                 calib_step_start = now
 
@@ -945,31 +1057,53 @@ while True:
     if running and not calib_active and controller is not None:
         gaze = controller["gaze"]
 
-        if controller_busy:
-            # Blinking: ignore the eyes, keep the current state
-            gaze_started = now
-
-        else:
-            if gaze != gaze_candidate:
-                gaze_candidate = gaze
+        if calibrated:
+            if controller_busy:
+                # Blinking: ignore the eyes, keep the current state
                 gaze_started = now
 
-            if gaze == "CENTER":
-                gaze_last_move = 0.0
+            else:
+                if gaze != gaze_candidate:
+                    gaze_candidate = gaze
+                    gaze_started = now
 
-            elif (
-                now - gaze_started >= GAZE_DWELL
-                and now - gaze_last_move >= GAZE_REPEAT
-            ):
-                # First move after a short look; keep looking to keep moving
-                word_index = move_selection(gaze, word_index)
-                gaze_last_move = now
+                if gaze == "CENTER":
+                    # Re-arm only after a steady centre, so a one-frame
+                    # flicker cannot trigger extra moves
+                    if now - gaze_started >= GAZE_REARM:
+                        gaze_last_move = 0.0
 
-        # Looking never selects anything. Only a double blink does.
+                    # Resting gaze: let the centre follow slow drift
+                    # (small head movements) so CENTER stays CENTER.
+                    if controller["fresh"]:
+                        sx, sy = gaze_vector(controller["offset"], calibration)
+
+                        if max(abs(sx), abs(sy)) < RECENTER_LIMIT:
+                            k = 1.0 - np.exp(-frame_dt / RECENTER_TAU)
+                            calibration["cx"] += k * (controller["offset"][0] - calibration["cx"])
+                            calibration["cy"] += k * (controller["offset"][1] - calibration["cy"])
+
+                elif (
+                    now - gaze_started >= GAZE_DWELL
+                    and now - gaze_last_move >= GAZE_REPEAT
+                ):
+                    # First move after a short look; keep looking to keep moving
+                    word_index = move_selection(gaze, word_index)
+                    gaze_last_move = now
+                    last_move_at = now
+
+        # Looking never selects anything. Only a double blink does - unless
+        # the highlight moved a moment ago (you may not have seen it yet).
         if controller["double_blink"]:
-            message_words.append(WORDS[word_index])
-            set_notice(f"ADDED: {WORDS[word_index]}", GREEN)
             controller["double_blink"] = False
+
+            if not calibrated:
+                set_notice("Press K to calibrate first", AMBER, 1.5)
+            elif now - last_move_at < SELECT_AFTER_MOVE:
+                set_notice("Highlight just moved - try again", AMBER, 1.5)
+            else:
+                message_words.append(WORDS[word_index])
+                set_notice(f"ADDED: {WORDS[word_index]}", GREEN)
 
     # -------------------- DASHBOARD --------------------
 
@@ -1001,9 +1135,36 @@ while True:
         )
 
     # Live gaze meter (shows how far you are looking)
-    if controller is not None and not calib_active and running:
+    if controller is not None and calibrated and not calib_active and running:
         meter_x, meter_y = gaze_vector(controller["offset"], calibration)
         draw_gaze_meter(canvas, meter_x, meter_y)
+
+    # Debug panel: raw iris position -> calibrated value -> direction -> word
+    if debug_mode and controller is not None and controller["offset"] is not None:
+        raw = controller["offset"]
+        dsx, dsy = gaze_vector(raw, calibration)
+
+        debug_lines = [
+            f"RAW     H {raw[0]:+.3f}  V {raw[1]:+.3f}",
+            f"CENTRE  H {calibration['cx']:+.3f}  V {calibration['cy']:+.3f}",
+            f"CALIB   H {dsx:+.2f}  V {dsy:+.2f}   (+-1 = trigger)",
+            "TRIG    L {:.3f} R {:.3f} U {:.3f} D {:.3f}".format(
+                calibration["trig_left"], calibration["trig_right"],
+                calibration["trig_up"], calibration["trig_down"]
+            ),
+            f"GAZE {controller['gaze']}   WORD {WORDS[word_index]}",
+        ]
+
+        rounded_box(
+            canvas, CAM_X + 8, CAM_Y + CAM_H - 104,
+            CAM_X + 400, CAM_Y + CAM_H - 8, PANEL, 8
+        )
+
+        for number, line in enumerate(debug_lines):
+            draw_text(
+                canvas, line,
+                (CAM_X + 18, CAM_Y + CAM_H - 86 + number * 17), AMBER, 0.42
+            )
 
     # ----- Message panel (under the camera) -----
     my1, my2 = 582, 654
@@ -1111,7 +1272,12 @@ while True:
     stat_y1, stat_y2 = 484, 548
     draw_panel(canvas, RIGHT_X1, stat_y1, RIGHT_X2, stat_y2)
 
-    gaze_text = controller["gaze"] if controller is not None else "NO FACE"
+    if controller is None:
+        gaze_text = "NO FACE"
+    elif not calibrated:
+        gaze_text = "PRESS K"
+    else:
+        gaze_text = controller["gaze"]
 
     draw_text(canvas, f"GAZE: {gaze_text}", (RIGHT_X1 + 16, stat_y1 + 26), CYAN_BRIGHT, 0.5)
     draw_text(canvas, f"HIGHLIGHT: {WORDS[word_index]}", (RIGHT_X1 + 200, stat_y1 + 26), WHITE, 0.5)
@@ -1153,7 +1319,8 @@ while True:
         events = controller["timeline"][-6:]
 
         if not events:
-            draw_text(canvas, "No blinks yet", (RIGHT_X1 + 16, tl_y1 + 56), GREY, 0.42)
+            idle_text = "No blinks yet" if controller["blinks"] == 0 else "No recent blinks"
+            draw_text(canvas, idle_text, (RIGHT_X1 + 16, tl_y1 + 56), GREY, 0.42)
 
         for slot, (number, stamp) in enumerate(events):
             chip_x = RIGHT_X1 + 48 + slot * 92
@@ -1174,10 +1341,10 @@ while True:
                 CYAN_BRIGHT if latest else WHITE, 0.4
             )
 
-            age = now - stamp
-            age_text = f"{age:.1f}s ago" if age < 100 else ">99s ago"
+            # Fixed label: seconds since the previous blink of this sequence
+            gap_text = "start" if slot == 0 else f"+{stamp - events[slot - 1][1]:.1f}s"
 
-            draw_text_centered(canvas, age_text, chip_x, tl_y1 + 76, GREY, 0.32)
+            draw_text_centered(canvas, gap_text, chip_x, tl_y1 + 76, GREY, 0.32)
 
     else:
         draw_text(canvas, "No blink data yet", (RIGHT_X1 + 16, tl_y1 + 56), GREY, 0.42)
@@ -1236,6 +1403,13 @@ while True:
             (bx1 + 16, by1 + 24), CYAN_BRIGHT, 0.55
         )
 
+        if debug_mode and controller is not None and controller["offset"] is not None:
+            raw_text = f"H {controller['offset'][0]:+.3f}  V {controller['offset'][1]:+.3f}"
+            draw_text(
+                canvas, raw_text,
+                (bx2 - 16 - text_width(raw_text, 0.42), by1 + 24), AMBER, 0.42
+            )
+
         if controller is None:
             draw_text(canvas, "Face not visible - turn back a little to the camera", (bx1 + 16, by1 + 50), AMBER, 0.5)
             progress = min(1.0, max(0.0, elapsed / CALIB_SETTLE))
@@ -1269,7 +1443,7 @@ while True:
             bar_colour, 4, cv2.LINE_AA
         )
 
-    cv2.imshow("Eye Controlled Communication", canvas)
+    cv2.imshow(WINDOW_NAME, canvas)
 
     # -------------------- KEYBOARD CONTROLS --------------------
 
